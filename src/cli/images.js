@@ -1,8 +1,9 @@
 // Conservative exact-image cleanup shared by release retention and uninstall.
 // An image is removed only when no retained manifest and no Docker container refers to it.
-export async function installationLabeledImages(run, installId, env) {
+export async function installationLabeledImages(run, installId, env, { required = false } = {}) {
   if (!installId) return new Set();
   const result = await run("docker", ["image", "ls", "--no-trunc", "--quiet", "--filter", `label=io.storybench.install=${installId}`], { timeoutMs: 30_000, env });
+  if (required && result.code !== 0) throw new Error("Cannot list installation-owned Docker images");
   return result.code === 0 ? new Set(result.stdout.trim().split("\n").filter(Boolean)) : new Set();
 }
 
@@ -12,7 +13,7 @@ async function imageInstallLabel(run, image, env) {
   return value === "<no value>" ? "" : value;
 }
 
-export async function removeImagesIfUnused(run, candidates, { retained = new Set(), installId = null, env } = {}) {
+export async function removeImagesIfUnused(run, candidates, { retained = new Set(), installId = null, env, dryRun = false } = {}) {
   let removed = 0;
   for (const image of new Set(candidates)) {
     if (!image || retained.has(image)) continue;
@@ -23,6 +24,7 @@ export async function removeImagesIfUnused(run, candidates, { retained = new Set
     // Unlabeled pre-ownership images may be shared by another installation. Only an
     // exact ownership label authorizes removal.
     if (!label || !installId || label !== installId) continue;
+    if (dryRun) { removed++; continue; }
     const result = await run("docker", ["image", "rm", image], { timeoutMs: 120_000, env });
     if (result.code === 0) removed++;
   }

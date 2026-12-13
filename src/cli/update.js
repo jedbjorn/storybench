@@ -6,14 +6,14 @@ import { checkCompatibility, readReleaseManifestAt, releaseIdentity } from "../r
 import { inspectDataRoot } from "../services/data-root.js";
 import { createMetadataBackup, currentRelease, mountPath, restoreMetadataBackup, stopService } from "./backup.js";
 import { CliError, EXIT } from "./errors.js";
-import { removeImagesIfUnused } from "./images.js";
+import { installationLabeledImages, removeImagesIfUnused } from "./images.js";
 import { activateSymlink, assertActivationStopped, installerMinimumFreeBytes, reusableRelease, stageRelease } from "./install.js";
 import { prepareService, startAndVerify } from "./lifecycle.js";
 import { withLock } from "./lock.js";
 import { interruptedTransitionHint, markTransitionRecoveryHandled, readReceipts, receiptName, reconcileInterruptedTransition, transitionDirectory, writeJsonAtomic } from "./receipts.js";
 import { activeWork, healthProblems, serviceStatus } from "./service.js";
 import { nonInteractiveGitEnv } from "./system.js";
-import { ensureInstallationId } from "./installation.js";
+import { ensureInstallationId, readInstallationId } from "./installation.js";
 import { unitName } from "./unit.js";
 import { configuredRoot } from "./root.js";
 import { readConfig, writeConfigAtomic } from "./config.js";
@@ -167,59 +167,81 @@ async function releaseAt(directory) {
   return found.ok ? { root: directory, file, manifest: found.manifest, identity: found.identity } : null;
 }
 
-export async function selectPreviousRelease(context, currentCommit, schemaVersion) {
+function previousTransition(context, currentCommit) {
   const transitions = readReceipts(transitionDirectory(context.xdg)).map(({ file, value }) => ({ file, ...value }))
     .filter((value) => [UPDATE_SCHEMA, ROLLBACK_SCHEMA].includes(value.schema) && value.outcome === "success")
     .sort((a, b) => Date.parse(b.completedAt || b.attemptedAt) - Date.parse(a.completedAt || a.attemptedAt));
-  const transition = transitions.find((value) => value.to?.commit === currentCommit && value.from?.commit && value.from.commit !== currentCommit);
-  const candidates = [];
-  if (transition) candidates.push({ commit: transition.from.commit, boundary: transition.backup?.path ?? null, transition });
-  for (const candidate of candidates) {
-    const release = candidate.release ?? await releaseAt(path.join(context.xdg.releases, candidate.commit));
-    if (release) return { ...candidate, release, compatibility: checkCompatibility(release.manifest, { schemaVersion }) };
-  }
-  return null;
+  return transitions.find((value) => value.to?.commit === currentCommit && value.from?.commit && value.from.commit !== currentCommit);
 }
 
-export function selectRetainedCommits(releases, { currentCommit, previousCommit, schemaVersion, maximum = 3 }) {
-  const ordered = releases.filter((release) => release.proven || release.commit === currentCommit || release.commit === previousCommit)
-    .sort((a, b) => Date.parse(b.activatedAt || 0) - Date.parse(a.activatedAt || 0));
-  const keep = new Set([currentCommit, previousCommit].filter(Boolean));
-  const compatible = ordered.find(({ manifest, proven }) => proven && checkCompatibility(manifest, { schemaVersion }).compatible);
-  if (compatible) keep.add(compatible.commit);
-  for (const release of ordered) if (release.proven && keep.size < maximum) keep.add(release.commit);
-  return keep;
+export async function selectPreviousRelease(context, currentCommit, schemaVersion) {
+  const transition = previousTransition(context, currentCommit);
+  if (!transition) return null;
+  const commit = transition.from.commit;
+  const release = await releaseAt(path.join(context.xdg.releases, commit));
+  if (!release) return null;
+  return { commit, boundary: transition.backup?.path ?? null, transition, release,
+    compatibility: checkCompatibility(release.manifest, { schemaVersion }) };
 }
 
-export async function retainReleases(context, currentCommit, previousCommit, schemaVersion) {
-  const successful = readReceipts(transitionDirectory(context.xdg)).map(({ value }) => value)
-    .filter((value) => [UPDATE_SCHEMA, ROLLBACK_SCHEMA].includes(value.schema) && value.outcome === "success")
-    .sort((a, b) => Date.parse(b.completedAt || 0) - Date.parse(a.completedAt || 0));
-  const activated = new Map();
-  for (const receipt of successful) {
-    if (receipt.to?.commit && !activated.has(receipt.to.commit)) activated.set(receipt.to.commit, receipt.completedAt);
-    if (receipt.from?.commit && !activated.has(receipt.from.commit)) activated.set(receipt.from.commit, receipt.attemptedAt);
+// Called under the lifecycle lock. Protect exactly the pair rollback would use,
+// even after a no-op update or a same-commit rebuild.
+export async function retainReleases(context, currentCommit, { currentOnly = false, dryRun = false } = {}) {
+  const { xdg, runCommand, env } = context;
+  const previous = currentOnly ? null : previousTransition(context, currentCommit)?.from.commit;
+  const keep = new Set([currentCommit, previous]);
+  const configured = readConfig(xdg.configFile)?.installId;
+  const installed = readInstallationId(xdg);
+  if (configured && installed && configured !== installed)
+    throw new CliError("The installed Storybench identity does not match its configuration");
+  const installId = installed ?? configured;
+  if (!lstatSync(xdg.releases).isDirectory()) throw new CliError("Refusing a linked release store");
+  const retained = new Set(), obsolete = [];
+  let foundCurrent = false;
+  for (const entry of readdirSync(xdg.releases, { withFileTypes: true })) {
+    if (!COMMIT.test(entry.name)) continue;
+    const directory = path.join(xdg.releases, entry.name);
+    const release = entry.isDirectory() ? await releaseAt(directory) : null;
+    // Do not guess which images a damaged or linked release might still reference.
+    if (!release || release.identity.commit !== entry.name)
+      throw new CliError(`Cannot safely identify release ${entry.name}`);
+    if (entry.name === currentCommit) foundCurrent = true;
+    if (keep.has(entry.name)) {
+      retained.add(release.manifest.images.app.id);
+      retained.add(release.manifest.images.worker.id);
+    } else obsolete.push(release);
   }
-  const releases = [];
-  let names = [];
-  try { names = readdirSync(context.xdg.releases).filter((name) => COMMIT.test(name)); } catch { return; }
-  for (const commit of names) {
-    const release = await releaseAt(path.join(context.xdg.releases, commit));
-    if (release) releases.push({ commit, manifest: release.manifest, proven: activated.has(commit), activatedAt: activated.get(commit) ?? null });
+  if (!foundCurrent) throw new CliError("Cannot identify the current release images");
+  // Include leftovers from failed builds and earlier attempts that found a busy image.
+  const candidates = await installationLabeledImages(runCommand, installId, env, { required: true });
+  for (const release of obsolete) {
+    candidates.add(release.manifest.images.app.id);
+    candidates.add(release.manifest.images.worker.id);
+    if (!dryRun) rmSync(release.root, { recursive: true });
   }
-  const keep = selectRetainedCommits(releases, { currentCommit, previousCommit, schemaVersion });
-  const retainedImages = new Set(releases.filter(({ commit }) => keep.has(commit))
-    .flatMap(({ manifest }) => [manifest.images.app.id, manifest.images.worker.id]));
-  const prunedImages = new Set();
-  for (const release of releases) if (!keep.has(release.commit)) {
-    const directory = path.join(context.xdg.releases, release.commit);
-    if (lstatSync(directory).isDirectory() && !lstatSync(directory).isSymbolicLink()) {
-      rmSync(directory, { recursive: true, force: true });
-      prunedImages.add(release.manifest.images.app.id); prunedImages.add(release.manifest.images.worker.id);
-    }
-  }
-  await removeImagesIfUnused(context.runCommand, prunedImages, { retained: retainedImages,
-    installId: readConfig(context.xdg.configFile)?.installId ?? null, env: context.env });
+  const images = await removeImagesIfUnused(runCommand, candidates, { retained, installId, env, dryRun });
+  return { commits: obsolete.map(({ identity }) => identity.commit), images };
+}
+
+async function cleanupAfterActivation(context, currentCommit) {
+  // A cleanup error must never undo a verified activation or its success receipt.
+  try { await retainReleases(context, currentCommit); }
+  catch (error) { context.out(`Release cleanup incomplete (${error.message}). Retry with storybench prune.`); }
+}
+
+export async function runPrune(context, { options }) {
+  return withLock(context.xdg.lockDir, "prune", async () => {
+    const pending = readReceipts(transitionDirectory(context.xdg)).find(({ value }) =>
+      [UPDATE_SCHEMA, ROLLBACK_SCHEMA].includes(value.schema) &&
+      (value.outcome === "in-progress" || (value.outcome === "interrupted" && !value.recoveryHandledAt)));
+    if (pending) throw new CliError(interruptedTransitionHint(pending));
+    const current = await currentRelease(context);
+    const dryRun = options["dry-run"];
+    const { commits, images } = await retainReleases(context, current.identity.commit, { dryRun, currentOnly: options["current-only"] });
+    context.out(`${dryRun ? "Would remove" : "Removed"} ${commits.length} release(s) and ${images} unused image(s).`);
+    for (const commit of commits) context.out(`  ${commit}`);
+    return EXIT.OK;
+  }, { timeoutMs: context.lockTimeoutMs });
 }
 
 function beforeStateFailure(before, force) {
@@ -306,6 +328,7 @@ export async function runUpdate(context, { options }) {
       const sameCommit = available.available === prior.identity.commit;
       if (sameCommit && await reusableRelease(prior.root, prior.identity.commit, context.runCommand)) {
         Object.assign(receipt, { outcome: "success", completedAt: new Date().toISOString(), noChange: true }); saveAttempt(file, receipt, adapters);
+        await cleanupAfterActivation(context, prior.identity.commit);
         context.out(`Storybench is already current at ${available.available}.`); return EXIT.OK;
       }
       failureStep = "build";
@@ -334,7 +357,7 @@ export async function runUpdate(context, { options }) {
       const health = await verifyActivation(context, config, target, wasRunning, adapters);
       Object.assign(receipt, { outcome: "success", completedAt: new Date().toISOString(), database: { identity: health.database.id, schema: health.schema.current } });
       saveAttempt(file, receipt, adapters);
-      await retainReleases(context, target.identity.commit, prior.identity.commit, health.schema.current);
+      await cleanupAfterActivation(context, target.identity.commit);
       context.out(`Updated Storybench ${prior.identity.commit} -> ${target.identity.commit}.\nRelease: ${target.identity.manifestId}\nImages: app ${target.identity.images.app}, worker ${target.identity.images.worker}\nMetadata backup: ${backup.directory}\nService: ${wasRunning ? "running and healthy" : "verified in an isolated container and left stopped"}.`);
       return EXIT.OK;
     } catch (error) {
@@ -396,7 +419,7 @@ export async function runRollback(context) {
       await prepareService(context, config, { releaseRoot: target.root, manifestPath: target.file });
       failureStep = "health"; step(adapters, "health"); const health = await verifyActivation(context, config, target, wasRunning, adapters);
       Object.assign(receipt, { outcome: "success", completedAt: new Date().toISOString(), database: { identity: health.database.id, schema: health.schema.current } }); saveAttempt(file, receipt, adapters);
-      await retainReleases(context, target.identity.commit, prior.identity.commit, health.schema.current);
+      await cleanupAfterActivation(context, target.identity.commit);
       context.out(`Rolled back Storybench ${prior.identity.commit} -> ${target.identity.commit}.\nRelease: ${target.identity.manifestId}\nMetadata backup: ${backup.directory}\nService: ${wasRunning ? "running and healthy" : "verified in an isolated container and left stopped"}.`);
       return EXIT.OK;
     } catch (error) {

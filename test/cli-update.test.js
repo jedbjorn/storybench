@@ -10,7 +10,7 @@ import { backupDatabase, restoreDatabase } from "../src/cli/backup-image.js";
 import { writeConfigAtomic } from "../src/cli/config.js";
 import { main } from "../src/cli/main.js";
 import { readReceipts, writeJsonAtomic } from "../src/cli/receipts.js";
-import { retainReleases, selectRetainedCommits, verifyActivation, verifyIsolated } from "../src/cli/update.js";
+import { retainReleases, verifyActivation, verifyIsolated } from "../src/cli/update.js";
 import { resolveXdg } from "../src/cli/xdg.js";
 import { createManifest, manifestId, readReleaseManifest } from "../src/runtime/manifest.js";
 import { bindDeckEvidence } from "../src/runtime/deck-evidence.js";
@@ -396,13 +396,6 @@ test("rollback uses the previous exact pair and refuses an incompatible schema w
 });
 
 test("retention keeps proven activations and never ranks a failed build by builtAt", async (t) => {
-  const values = [
-    { commit: OLD, proven: true, activatedAt: "2026-09-19", manifest: manifest(OLD, "1", "2", { min: 0, max: 9 }) },
-    { commit: NEW, proven: false, activatedAt: null, manifest: manifest(NEW, "3", "4", { min: 0, max: 9 }) },
-    { commit: OTHER, proven: true, activatedAt: "2026-09-21", manifest: manifest(OTHER, "5", "6", { min: 0, max: 9 }) },
-  ];
-  assert.deepEqual(selectRetainedCommits(values, { currentCommit: OTHER, previousCommit: OLD, schemaVersion: 9 }), new Set([OTHER, OLD]));
-
   const s = await fixture(t, { active: false });
   const failed = manifest(OTHER, "5", "6");
   const failedDirectory = path.join(s.xdg.releases, OTHER); mkdirSync(failedDirectory); writeFileSync(path.join(failedDirectory, "manifest.json"), JSON.stringify(failed));
@@ -414,12 +407,104 @@ test("retention keeps proven activations and never ranks a failed build by built
     completedAt: "2026-09-21T00:01:00Z", from: { commit: NEW }, to: { commit: OTHER }, failureStep: "health" });
   const removed = [];
   await retainReleases({ xdg: s.xdg, env: s.env, runCommand: async (command, args) => {
+    if (command === "docker" && args[0] === "image" && args[1] === "ls") return { code: 0, stdout: "", stderr: "" };
     if (command === "docker" && args[0] === "ps") return { code: 0, stdout: "", stderr: "" };
     if (command === "docker" && args[0] === "image" && args[1] === "inspect") return { code: 0, stdout: "sb-update-test\n", stderr: "" };
     if (command === "docker" && args[0] === "image" && args[1] === "rm") { removed.push(args[2]); return { code: 0, stdout: args[2], stderr: "" }; }
     throw new Error(`unexpected command ${command} ${args.join(" ")}`);
-  } }, NEW, OLD, 9);
+  } }, NEW);
   assert.equal(existsSync(failedDirectory), false);
   assert.deepEqual(new Set(removed), new Set([failed.images.app.id, failed.images.worker.id]));
   assert.equal(existsSync(path.join(s.xdg.releases, OLD)), true); assert.equal(existsSync(path.join(s.xdg.releases, NEW)), true);
+});
+
+test("prune previews and removes the third proven release and retries unused installation images", async (t) => {
+  const s = await fixture(t);
+  const third = path.join(s.xdg.releases, OTHER);
+  mkdirSync(third);
+  seedReleaseModules(third);
+  writeJsonAtomic(path.join(third, "manifest.json"), manifest(OTHER, "1", "5"));
+  for (const [index, [from, to]] of [[OTHER, NEW], [NEW, OLD], [OLD, OLD]].entries())
+    writeJsonAtomic(path.join(s.xdg.state, "updates", index + ".json"), { schema: "storybench.update/1", outcome: "success",
+      completedAt: new Date(index * 1000).toISOString(), from: { commit: from }, to: { commit: to } });
+  const removed = [], available = new Set("12345678".split("").map(image));
+  let busy = true;
+  const runCommand = async (command, args) => {
+    assert.equal(command, "docker");
+    if (args[0] === "ps") return { code: 0, stdout: busy && args.includes("ancestor=" + image("6")) ? "container" : "" };
+    assert.equal(args[0], "image");
+    if (args[1] === "ls") {
+      assert.ok(args.includes("label=io.storybench.install=sb-update-test"));
+      return { code: 0, stdout: [...available].join("\n") };
+    }
+    if (args[1] === "inspect") return { code: 0, stdout: args[2] === image("7") ? "foreign" : "sb-update-test" };
+    assert.deepEqual(args, ["image", "rm", args[2]]);
+    removed.push(args[2]);
+    available.delete(args[2]);
+    return { code: 0 };
+  };
+  const preview = await s.run(["prune", "--dry-run"], { runCommand });
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.match(preview.stdout, /Would remove 1 release.*2 unused/);
+  assert.ok(preview.stdout.includes(OTHER));
+  assert.ok(existsSync(third));
+  assert.deepEqual(removed, []);
+  const result = await s.run(["prune"], { runCommand });
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(readdirSync(s.xdg.releases).sort(), [OLD, NEW]);
+  assert.deepEqual(removed, [image("5"), image("8")]);
+  busy = false;
+  assert.equal((await s.run(["prune"], { runCommand })).code, 0);
+  assert.equal(removed.at(-1), image("6"));
+  assert.equal((await s.run(["prune", "--current-only"], { runCommand })).code, 0);
+  assert.deepEqual(readdirSync(s.xdg.releases), [OLD]);
+  assert.deepEqual([...available], [image("1"), image("2"), image("7")]);
+  assert.deepEqual(s.system.calls, []);
+  assert.equal(databaseInfo(s.root).name, "Sentinel");
+});
+
+test("prune leaves interrupted transitions and linked releases untouched", async (t) => {
+  const s = await fixture(t);
+  const file = path.join(s.xdg.state, "updates", "pending.json");
+  const pending = { schema: "storybench.update/1", outcome: "in-progress", pid: 99999999 };
+  writeJsonAtomic(file, pending);
+  const result = await s.run(["prune", "--dry-run"]);
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /interrupted/);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), pending);
+  rmSync(file);
+  symlinkSync(s.root, path.join(s.xdg.releases, OTHER));
+  assert.notEqual((await s.run(["prune"])).code, 0);
+  assert.ok(existsSync(path.join(s.xdg.releases, NEW)));
+  assert.equal(databaseInfo(s.root).name, "Sentinel");
+});
+
+test("cleanup failure cannot roll back a healthy update", async (t) => {
+  const s = await fixture(t, { active: false });
+  const result = await s.run(["update"], { runCommand: async () => { throw new Error("offline"); } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /cleanup incomplete/);
+  assert.equal(path.basename(readlinkSync(s.xdg.current)), NEW);
+  assert.equal(readReceipts(path.join(s.xdg.state, "updates"))[0].value.outcome, "success");
+});
+
+test("an already-current update prunes stale releases and preserves the previous transition", async (t) => {
+  const s = await fixture(t);
+  const third = path.join(s.xdg.releases, OTHER);
+  mkdirSync(third);
+  seedReleaseModules(third);
+  writeJsonAtomic(path.join(third, "manifest.json"), manifest(OTHER, "5", "6"));
+  writeJsonAtomic(path.join(s.xdg.state, "updates", "previous.json"), { schema: "storybench.update/1", outcome: "success",
+    completedAt: "2026-09-20T00:01:00Z", from: { commit: NEW }, to: { commit: OLD } });
+  s.adapters.fetchAvailable = async () => ({ available: OLD });
+  const result = await s.run(["update"], { runCommand: async (_command, args) => {
+    if (args[1] === "inspect") return { code: 0, stdout: args[2] };
+    if (args[1] === "ls") return { code: 0, stdout: "" };
+    if (args[0] === "ps") return { code: 0, stdout: "busy" };
+    throw new Error("unexpected command");
+  } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /already current/);
+  assert.deepEqual(readdirSync(s.xdg.releases).sort(), [OLD, NEW]);
+  assert.deepEqual(s.system.calls, []);
 });
