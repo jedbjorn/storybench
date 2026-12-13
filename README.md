@@ -144,6 +144,7 @@ This reference is checked against the CLI help. Run `storybench help COMMAND`, `
 | `storybench doctor` | Run read-only installation, runtime, data and provider-readiness checks. |
 | `storybench backup` | Back up shared SQLite metadata and configuration; media is excluded. |
 | `storybench update [--check \| --force]` | Compare or activate the recorded origin/ref; force only bypasses the active-work gate. |
+| `storybench prune [--dry-run] [--current-only]` | Remove old releases and unused installation images. Preview with `--dry-run`. |
 | `storybench rollback` | Activate the previous retained release only when its schema range is compatible. |
 | `storybench uninstall [--yes]` | Remove the installed application while preserving user data and login state. |
 | `storybench help [COMMAND [SUBCOMMAND]]` | Show general or command-specific help. |
@@ -191,7 +192,9 @@ storybench backup
 
 If Storybench is running and idle, backup stops it safely and restarts it. Active work is refused. Media is not included, so separately back up the data root for complete disaster recovery.
 
-`storybench rollback` selects the previous retained exact app/worker release only when that release supports the current shared-database schema. It takes another metadata backup and proves health. If newer work followed an incompatible migration, rollback refuses and identifies the relevant backup/recovery boundary; it never silently restores old metadata and discards newer changes. At most three releases are retained by this pruning policy: the current release, the previous release and, when available, another recently proven release; the retained set also ensures that a proven schema-compatible release is kept, which may already be the current or previous release. Rollback is one step back. Older release directories and their images are removed after each successful update or rollback only when those images are unreferenced.
+`storybench rollback` selects the previous retained exact app/worker release only when that release supports the current shared-database schema. It takes another metadata backup and proves health. If newer work followed an incompatible migration, rollback refuses and identifies the relevant backup/recovery boundary; it never silently restores old metadata and discards newer changes. After a successful update or rollback, Storybench keeps the current release and its one-step rollback target. It retries unused images from earlier builds, including when an update finds you are already current. It leaves Docker’s build cache, data and backups alone.
+
+Run `storybench prune --dry-run` to preview the same cleanup, then `storybench prune` to run it without an update. Use `--current-only` only if you are willing to give up the rollback release. Images shared with a retained release, used by a container or missing this installation’s ownership label are preserved.
 
 Metadata backups are under `~/.local/state/storybench/backups/`. Atomic update/rollback receipts are under `~/.local/state/storybench/updates/`. `status` and `doctor` report an interrupted transition; rerun the named update or rollback command to reconcile it. Restoring an older backup is a separate, deliberate recovery operation because it can discard newer metadata.
 

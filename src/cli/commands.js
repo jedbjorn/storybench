@@ -16,7 +16,7 @@ import { ensureInstallationId } from "./installation.js";
 import { runDoctor } from "./doctor.js";
 import { runUninstall } from "./uninstall.js";
 import { runBackup } from "./backup.js";
-import { runRollback, runUpdate } from "./update.js";
+import { runPrune, runRollback, runUpdate } from "./update.js";
 
 export { configuredRoot };
 import { assertOwnedWritable, mountPath } from "./fs-safety.js";
@@ -270,6 +270,11 @@ export const COMMANDS = {
       "If the previous release cannot read the current schema, rollback refuses and names the relevant backup and recovery boundary.\n" +
       "It never restores an older database backup implicitly or hides the resulting metadata loss.",
     examples: ["storybench rollback"], run: runRollback },
+  prune: { usage: "storybench prune [--dry-run] [--current-only]", summary: "Remove old releases and unused installation images", args: [0, 0],
+    description: "Keeps the current release and its one-step rollback by default. Leaves data, backups and build cache untouched.",
+    options: { "dry-run": { type: "boolean", help: "Preview cleanup without removing releases or images" },
+      "current-only": { type: "boolean", help: "Also discard the rollback release" } },
+    examples: ["storybench prune --dry-run", "storybench prune"], run: runPrune },
   uninstall: { usage: "storybench uninstall [--yes]", summary: "Remove the app while preserving all user data and login state", args: [0, 0],
     description: "Stops only this installation, removes its launcher, unit, source mirror, releases, owned containers and safe-to-remove images.\n" +
       "The configured data root, configuration, backups, native sessions, and host Codex/Claude credentials are always preserved.\n" +
