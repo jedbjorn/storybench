@@ -1,4 +1,9 @@
-# Storybench
+# Storybench (legacy)
+
+> [!IMPORTANT]
+> **This version is retired.** Development has moved to [Storybench Next](https://github.com/jedbjorn/storybench-next). [Get the current desktop app](https://designs-os.com/storybench/) for Windows, macOS or Arch Linux.
+>
+> The original Linux app no longer receives support or security fixes. It uses a separate data store. Running `storybench update` only updates this legacy installation. The instructions below are for existing users and historical reference.
 
 [![test](https://github.com/jedbjorn/storybench/actions/workflows/test.yml/badge.svg)](https://github.com/jedbjorn/storybench/actions/workflows/test.yml)
 [![Unique cloners in the last 14 days](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjedbjorn%2Fsubfloor%2Fclone-traffic%2Funique-cloners.json&query=%24%5B%27storybench%27%5D.unique_cloners_14d&label=unique%20cloners%20%2814d%29&color=blue&style=flat-square)](https://github.com/jedbjorn/subfloor/blob/clone-traffic/unique-cloners.json)
@@ -51,7 +56,7 @@ Storybench reuses the current host logins at `~/.codex/auth.json` and `~/.claude
 
 ## Install
 
-Clone the repository, then run the bootstrap from its root.
+To reinstall the original Linux app, clone this repository and run the bootstrap from its root.
 
 ```sh
 git clone https://github.com/jedbjorn/storybench /tmp/storybench-src
@@ -256,19 +261,11 @@ Lifecycle failures do not implicitly create storage, switch channels, delete med
 
 ## Reporting a problem to the project
 
-Ask the production agent in chat to report a Storybench problem or idea. It checks the project's public tracker (`jedbjorn/storybench`) for an existing issue, prepares a report, and gives you one link. Open the link in your default browser, where you are normally signed in to GitHub: it opens GitHub's new-issue form with the title and body filled in. Read it, attach files there if you want, and press **Submit**. Tell the agent when it is submitted and it reads the issue back and gives you its address.
+The built-in reporter targets this repository, which no longer accepts new reports. For problems with Storybench Next, [use its feedback form](https://github.com/jedbjorn/storybench-next/issues/new?template=feedback.md). Keep credentials and security details private. See [SECURITY.md](SECURITY.md).
 
-- Storybench holds no GitHub login, token or app. Nothing is filed until you press Submit, under your own GitHub account.
-- What leaves the machine before that: unauthenticated read requests from the app to GitHub's public API, carrying only search words or an issue number. The report text leaves only inside the address your own browser opens.
-- GitHub limits unauthenticated requests to 60 an hour and 10 searches a minute per network address. When the limit or the network stops a check, the agent says the check did not run; it never reports that as "no duplicates".
-- The link is best effort. If it does not open or does not fill the form, say so: the agent posts the draft in chat to copy, and what you do with it is yours. Reports too long for a link are given as a draft the same way.
-- The destination is fixed in the app's package metadata (`repository` and `bugs` in `package.json`) and cannot be changed from chat. A fork that wants its own tracker changes that metadata and ships its own build.
-- Security problems are not prepared as public issues; see [SECURITY.md](SECURITY.md).
+## Legacy limitations
 
-## Current limitations
-
-- The repository is public and MIT-licensed. There are still no published packages, images, badges, `curl | sh` installer or release-hosting promises — install from a clone as described above.
-- Support is limited to a single local Linux creator account with Docker and `systemd --user`. There is no LAN binding, multi-user tenancy, remote host, app authentication or automatic login startup.
+- This version is designed for a single local Linux creator account with Docker and `systemd --user`. There is no LAN binding, multi-user tenancy, remote host, app authentication or automatic login startup.
 - All channels share one SQLite database and one service. Portable self-contained channels, arbitrary workspace merging and generic channel import/export are not delivered.
 - Codex and Claude Code are the supported production harnesses. Available models and effort controls depend on the installed harness and account; failed discovery or access is reported without substitution.
 - Agent tools and episode-rendered skills provide capabilities and orientation, not a guarantee of creative quality or a prescribed editorial workflow. Evaluation with the creator's real footage, including whether the output is good enough, remains pending after technical delivery.

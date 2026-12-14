@@ -6,11 +6,14 @@ fail() {
   exit 1
 }
 
+printf '%s\n' 'Legacy Storybench is retired and receives no security updates.' \
+  'For Storybench Next, see https://github.com/jedbjorn/storybench-next' >&2
+
 if [[ ${1-} == --help || ${1-} == -h ]]; then
   cat <<'EOF'
 Usage: ./install.sh
 
-Install the exact commit from this clean private checkout for the current Linux user.
+Install the exact commit from this clean legacy checkout for the current Linux user.
 The installer uses XDG locations, never sudo, never edits shell startup files, and does
 not start Storybench. Host requirements: Node 24+, Git, rootless Docker and systemd --user.
 EOF
