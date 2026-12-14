@@ -1,7 +1,7 @@
 # Storybench (legacy)
 
 > [!IMPORTANT]
-> **This version is retired.** Development has moved to [Storybench Next](https://github.com/jedbjorn/storybench-next). [Get the current desktop app](https://designs-os.com/storybench/) for macOS or Arch Linux.
+> **This version is retired.** Development has moved to [Storybench Next](https://github.com/jedbjorn/storybench-next). [Get the current desktop app](https://designs-os.com/storybench/) for Windows, macOS or Arch Linux.
 >
 > The original Linux app no longer receives support or security fixes. It uses a separate data store. Running `storybench update` only updates this legacy installation. The instructions below are for existing users and historical reference.
 
